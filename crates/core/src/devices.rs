@@ -72,6 +72,12 @@ impl Device {
         !self.physical
     }
 
+    /// A connected iPhone: its screen comes as video from AVFoundation (macOS
+    /// only), with no input, so nothing can drive it, agents included.
+    pub fn view_only(&self) -> bool {
+        self.platform == Platform::Ios && self.physical
+    }
+
     pub fn subtitle(&self) -> String {
         self.os
             .clone()
@@ -137,7 +143,7 @@ pub fn hub_devices(json: &str, avds: &[String]) -> Result<(Vec<Device>, Vec<Stri
             let (Some(id), Some(name)) = (device["id"].as_str(), device["name"].as_str()) else {
                 continue;
             };
-            // iOS phones on a cable aren't supported here.
+            // A connected iPhone comes from AVFoundation, not the hub.
             if platform == Platform::Ios && device["physical"] == true {
                 continue;
             }
@@ -190,13 +196,65 @@ pub fn hub_devices(json: &str, avds: &[String]) -> Result<(Vec<Device>, Vec<Stri
 
 /// The devices agents may use (`gentle-device`, launches they start):
 /// simulators and emulators, plus physical devices only when the user allows
-/// it (`physical`, off by default). The app still never powers a physical
-/// one.
+/// it (`physical`, off by default), never a view-only iPhone. The app still
+/// never powers a physical one.
 pub fn agent_devices(devices: Vec<Device>, physical: bool) -> Vec<Device> {
     devices
         .into_iter()
-        .filter(|d| physical || !d.physical)
+        // An iPhone can't be driven, whatever the setting says.
+        .filter(|d| !d.view_only() && (physical || !d.physical))
         .collect()
+}
+
+/// The connected iPhones (AVFoundation's screen devices) added to the hub's
+/// list, keeping the list's order; one the list already has isn't repeated.
+pub fn with_iphones(mut devices: Vec<Device>, iphones: Vec<Device>) -> Vec<Device> {
+    for phone in iphones {
+        if !devices.iter().any(|d| d.key() == phone.key()) {
+            devices.push(phone);
+        }
+    }
+    sort_devices(&mut devices);
+    devices
+}
+
+/// What the app may do with the camera (an iPhone's screen is one), as
+/// macOS reports it. Reading it never asks the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraAccess {
+    /// Never asked: opening an iPhone tab asks.
+    NotDetermined,
+    Denied,
+    /// A policy (parental controls, MDM) forbids it.
+    Restricted,
+    Authorized,
+}
+
+/// What a view-only (iPhone) tab shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewOnlyBody {
+    /// Unplugged; the screen comes back when it is plugged in again.
+    Disconnected,
+    /// macOS is asking the user for the camera.
+    AskingPermission,
+    /// Camera access was refused: System Settings can allow it.
+    PermissionDenied,
+    /// Allowed, before the first frame arrives.
+    Starting,
+    /// The phone's screen.
+    Live,
+}
+
+/// The body of a view-only tab: unplugged first (nothing to ask for), then
+/// the camera permission, then the screen once a frame came.
+pub fn view_only_body(access: CameraAccess, disconnected: bool, has_frame: bool) -> ViewOnlyBody {
+    match access {
+        _ if disconnected => ViewOnlyBody::Disconnected,
+        CameraAccess::NotDetermined => ViewOnlyBody::AskingPermission,
+        CameraAccess::Denied | CameraAccess::Restricted => ViewOnlyBody::PermissionDenied,
+        CameraAccess::Authorized if has_frame => ViewOnlyBody::Live,
+        CameraAccess::Authorized => ViewOnlyBody::Starting,
+    }
 }
 
 /// What a hub-viewed tab (an emulator, simulator or Android phone) shows.
@@ -245,6 +303,30 @@ pub fn may_power(device: &Device, power: Power) -> bool {
             Power::Boot => !device.state.is_running(),
             Power::Shutdown => true,
         }
+}
+
+/// What a poll does with the connected iPhones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IphonePoll {
+    /// "Use devices" is off: none is listed, and any listed before goes.
+    Clear,
+    /// List them now.
+    List,
+    /// Leave the last list as it is (no panel shows, or listed recently).
+    Keep,
+}
+
+/// The iPhone poll's decision: `enabled` is "Use devices", `watching` a
+/// panel showing, `due` the listing interval elapsed (or a panel just
+/// showed).
+pub fn iphone_poll(enabled: bool, watching: bool, due: bool) -> IphonePoll {
+    if !enabled {
+        IphonePoll::Clear
+    } else if watching && due {
+        IphonePoll::List
+    } else {
+        IphonePoll::Keep
+    }
 }
 
 /// A heading of the device list and the + menu.
@@ -703,6 +785,120 @@ mod tests {
         assert!(!disconnected(&emulator, std::slice::from_ref(&usb)));
     }
 
+    fn iphone(id: &str, name: &str) -> Device {
+        Device {
+            platform: Platform::Ios,
+            id: id.into(),
+            name: name.into(),
+            state: State::Ready,
+            os: None,
+            physical: true,
+        }
+    }
+
+    #[test]
+    fn a_connected_iphone_is_view_only_and_never_powered_by_the_app() {
+        let phone = iphone("00008020-0019296222EA002E", "iPhone XS");
+        assert!(phone.view_only());
+        assert!(!phone.app_controls_power());
+        assert_eq!(phone.key(), "00008020-0019296222EA002E");
+        // Simulators, emulators and Android phones are not view-only.
+        let simulator = Device {
+            physical: false,
+            ..iphone("U1", "iPhone 17")
+        };
+        assert!(!simulator.view_only());
+        assert!(!device("31855882", "OnePlus BE2029", State::Ready, true).view_only());
+        assert!(!device("emulator-5554", "Pixel_7", State::Ready, false).view_only());
+    }
+
+    #[test]
+    fn agents_never_see_an_iphone_even_when_physical_devices_are_allowed() {
+        let devices = vec![
+            iphone("00008020-0019296222EA002E", "iPhone XS"),
+            device("31855882", "OnePlus BE2029", State::Ready, true),
+            device("emulator-5554", "Pixel_7", State::Ready, false),
+        ];
+        for allowed in [false, true] {
+            assert!(
+                agent_devices(devices.clone(), allowed)
+                    .iter()
+                    .all(|d| !d.view_only()),
+                "physical_agents = {allowed}"
+            );
+        }
+        let allowed: Vec<String> = agent_devices(devices, true)
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(
+            allowed,
+            vec!["31855882".to_string(), "emulator-5554".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_hub_never_lists_an_iphone_and_iphones_join_the_connected_group() {
+        // A physical iOS entry from the hub is dropped: iPhones come from
+        // AVFoundation only, keyed by its id.
+        let json = r#"{"simulators": [
+              {"id": "U1", "name": "iPhone 17", "booted": true, "physical": false},
+              {"id": "00008020-X", "name": "iPhone XS", "booted": true, "physical": true}],
+            "emulators": [
+              {"id": "emulator-5554", "name": "Pixel_7", "booted": true, "physical": false}]}"#;
+        let (listed, _) = hub_devices(json, &[]).unwrap();
+        let ids: Vec<&str> = listed.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, vec!["emulator-5554", "U1"]);
+
+        let phone = iphone("AVF-1", "iPhone XS");
+        let merged = with_iphones(listed, vec![phone.clone(), phone.clone()]);
+        let ids: Vec<&str> = merged.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, vec!["AVF-1", "emulator-5554", "U1"]);
+        let groups: Vec<(DeviceGroup, Vec<&str>)> = device_groups(&merged)
+            .into_iter()
+            .map(|(g, ds)| (g, ds.iter().map(|d| d.id.as_str()).collect()))
+            .collect();
+        assert_eq!(
+            groups,
+            vec![
+                (DeviceGroup::Connected, vec!["AVF-1"]),
+                (DeviceGroup::Virtual, vec!["emulator-5554", "U1"]),
+            ]
+        );
+        // Unplugged: missing from the next list, and back when it returns.
+        assert!(disconnected(&phone, &merged[1..]));
+        assert!(!disconnected(&phone, &merged));
+    }
+
+    #[test]
+    fn an_iphone_tab_asks_for_the_camera_then_shows_the_screen() {
+        use CameraAccess::*;
+        assert_eq!(
+            view_only_body(NotDetermined, false, false),
+            ViewOnlyBody::AskingPermission
+        );
+        assert_eq!(
+            view_only_body(Denied, false, false),
+            ViewOnlyBody::PermissionDenied
+        );
+        assert_eq!(
+            view_only_body(Restricted, false, true),
+            ViewOnlyBody::PermissionDenied
+        );
+        assert_eq!(
+            view_only_body(Authorized, false, false),
+            ViewOnlyBody::Starting
+        );
+        assert_eq!(view_only_body(Authorized, false, true), ViewOnlyBody::Live);
+        // Unplugged wins over every permission state.
+        for access in [NotDetermined, Denied, Restricted, Authorized] {
+            assert_eq!(
+                view_only_body(access, true, true),
+                ViewOnlyBody::Disconnected
+            );
+        }
+    }
+
     #[test]
     fn a_physical_android_the_hub_lists_as_not_booted_is_kept_as_shutdown() {
         // adb `unauthorized`/`offline`: listed, but not usable yet.
@@ -766,13 +962,29 @@ mod tests {
     #[test]
     fn the_app_powers_only_virtual_devices_it_may_boot_or_shut_down() {
         let android = device("31855882", "OnePlus BE2029", State::Ready, true);
+        let iphone = Device {
+            platform: Platform::Ios,
+            ..device("00008020-X", "iPhone XS", State::Ready, true)
+        };
         let off = device("Pixel_7", "Pixel_7", State::Shutdown, false);
         let running = device("emulator-5554", "Pixel_7", State::Ready, false);
-        let rows: Vec<(bool, bool)> = [&android, &off, &running]
+        let rows: Vec<(bool, bool)> = [&android, &iphone, &off, &running]
             .into_iter()
             .map(|d| (may_power(d, Power::Boot), may_power(d, Power::Shutdown)))
             .collect();
-        assert_eq!(rows, vec![(false, false), (true, true), (false, true)]);
+        assert_eq!(
+            rows,
+            vec![(false, false), (false, false), (true, true), (false, true)]
+        );
+    }
+
+    #[test]
+    fn iphones_are_listed_only_while_devices_are_on_and_a_panel_shows() {
+        assert_eq!(iphone_poll(false, true, true), IphonePoll::Clear);
+        assert_eq!(iphone_poll(false, false, false), IphonePoll::Clear);
+        assert_eq!(iphone_poll(true, true, true), IphonePoll::List);
+        assert_eq!(iphone_poll(true, false, true), IphonePoll::Keep);
+        assert_eq!(iphone_poll(true, true, false), IphonePoll::Keep);
     }
 
     #[test]
