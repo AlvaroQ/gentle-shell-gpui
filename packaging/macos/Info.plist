@@ -30,6 +30,8 @@
 	<true/>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>Gentle Shell shows a connected iPhone's screen, which macOS offers as a camera. It is used only while an iPhone tab is open.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>MIT License</string>
 </dict>

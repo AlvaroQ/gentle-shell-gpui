@@ -6,16 +6,21 @@
 //! tab) and drive them with `agent-device`, so nothing opens Simulator.app or
 //! an emulator window outside the app. A phone on USB shows too, under
 //! "Connected devices", through the same viewer; the app never boots or
-//! shuts it down and agents don't see it.
+//! shuts it down and agents don't see it. On macOS a connected iPhone shows
+//! there too, view-only: its screen comes as video from AVFoundation
+//! ([`iphone`]), never through the hub, and agents never see it.
 //!
 //! [`Hub`] is app-wide: one hub process, started on first use while
 //! Configuration → Devices has "Use devices" on, and the device list, polled
 //! only while a panel shows or a device is booting. Devices the app booted
-//! are shut down when it quits.
+//! are shut down when it quits. Connected iPhones are listed apart from the
+//! hub (they don't need it, or Node), only while a panel shows.
 
 pub mod cli;
 mod hub;
 mod instructions;
+#[cfg(target_os = "macos")]
+mod iphone;
 mod panel;
 mod sdk;
 
@@ -36,6 +41,10 @@ const QUIT_WAIT: Duration = Duration::from_secs(2);
 /// How long the hub keeps serving the shutdowns sent on quit before it's
 /// stopped; a device takes longer to stop than quitting may wait.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(1500);
+/// The shortest wait between two listings of connected iPhones, even while
+/// the hub's list is polled faster for a booting device.
+#[cfg(target_os = "macos")]
+const IPHONE_POLL: Duration = Duration::from_secs(3);
 
 /// What the hub is doing.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +63,12 @@ pub struct Hub {
     status: HubStatus,
     process: Option<hub::HubProcess>,
     devices: Vec<Device>,
+    /// The hub's own list, before connected iPhones join it.
+    listed: Vec<Device>,
+    /// Connected iPhones (macOS), listed whether or not the hub runs.
+    iphones: Vec<Device>,
+    /// When iPhones were last listed; `None` before the first time.
+    iphones_at: Option<Instant>,
     /// What the hub couldn't list (no Xcode, no SDK, …).
     errors: Vec<String>,
     /// Devices this app booted: quitting shuts them down.
@@ -91,6 +106,12 @@ impl Hub {
                 };
                 cx.background_executor().timer(wait).await;
                 crate::shared::diagnostics::tick();
+                if this
+                    .update(cx, |hub, cx| hub.poll_iphones(false, cx))
+                    .is_err()
+                {
+                    return;
+                }
                 let Some(port) = port else { continue };
                 let listed = cx
                     .background_executor()
@@ -109,6 +130,9 @@ impl Hub {
             status: HubStatus::Off,
             process: None,
             devices: Vec::new(),
+            listed: Vec::new(),
+            iphones: Vec::new(),
+            iphones_at: None,
             errors: Vec::new(),
             booted_here: Vec::new(),
             booting: Vec::new(),
@@ -133,6 +157,8 @@ impl Hub {
         self.prefs = prefs;
         if !prefs.enabled {
             self.stop(cx);
+            // Connected iPhones go too.
+            self.poll_iphones(true, cx);
         }
         cx.notify();
     }
@@ -150,6 +176,12 @@ impl Hub {
 
     pub fn devices(&self) -> &[Device] {
         &self.devices
+    }
+
+    /// Whether connected iPhones were listed at least once, so a missing
+    /// one was unplugged rather than not looked for yet.
+    pub fn iphones_listed(&self) -> bool {
+        self.iphones_at.is_some()
     }
 
     pub fn errors(&self) -> &[String] {
@@ -188,10 +220,10 @@ impl Hub {
                         .iter()
                         .any(|d| &d.key() == key && d.state == State::Ready)
                 });
-                if self.devices != devices || self.errors != errors {
-                    self.devices = devices;
+                if self.listed != devices || self.errors != errors {
+                    self.listed = devices;
                     self.errors = errors;
-                    cx.notify();
+                    self.merge(cx);
                 }
             }
             // The hub went away (crashed, killed): start it again on demand.
@@ -204,10 +236,50 @@ impl Hub {
         }
     }
 
+    /// The shown list: the hub's, plus the connected iPhones.
+    fn merge(&mut self, cx: &mut Context<Self>) {
+        let devices = gentle_core::devices::with_iphones(self.listed.clone(), self.iphones.clone());
+        if self.devices != devices {
+            self.devices = devices;
+            cx.notify();
+        }
+    }
+
+    /// List connected iPhones (macOS) while "Use devices" is on and a panel
+    /// shows, at most every [`IPHONE_POLL`], whatever the hub is doing; with
+    /// it off none is listed and any listed before is cleared. Nothing is
+    /// enumerated while no panel shows: a hidden panel's iPhone tab has no
+    /// capture either. AVFoundation's device list stays current on the main
+    /// thread; listing never asks for the camera. `now` lists at once (a
+    /// panel just showed).
+    fn poll_iphones(&mut self, now: bool, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            use gentle_core::devices::{IphonePoll, iphone_poll};
+            let due = now || self.iphones_at.is_none_or(|at| at.elapsed() >= IPHONE_POLL);
+            match iphone_poll(self.prefs.enabled, self.watchers > 0, due) {
+                IphonePoll::Keep => {}
+                IphonePoll::Clear => {
+                    self.iphones_at = None;
+                    self.iphones.clear();
+                    self.merge(cx);
+                }
+                IphonePoll::List => {
+                    self.iphones_at = Some(Instant::now());
+                    self.iphones = crate::platform::iphone::list();
+                    self.merge(cx);
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (now, cx);
+    }
+
     /// A panel started or stopped showing.
     pub fn watch(&mut self, showing: bool, cx: &mut Context<Self>) {
         if showing {
             self.watchers += 1;
+            self.poll_iphones(true, cx);
             self.ensure(cx);
             self.refresh(cx);
         } else {
@@ -253,7 +325,9 @@ impl Hub {
                 .detach();
         }
         self.status = HubStatus::Off;
-        self.devices.clear();
+        self.listed.clear();
+        // Connected iPhones aren't the hub's: `set_prefs` clears them.
+        self.merge(cx);
         cx.notify();
     }
 

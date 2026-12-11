@@ -1,7 +1,8 @@
 //! The window's device panel: one tab per simulator, emulator or phone on a
 //! cable, each the hub's live viewer pinned to that device. Docked as a column at the right
 //! by default, or floating as a card; a button switches. Only the active
-//! tab has a web view, so background tabs cost nothing.
+//! tab has a web view, so background tabs cost nothing. A connected iPhone
+//! (macOS) shows its screen as video instead, view-only ([`super::iphone`]).
 
 use crate::shared::button::ActionButton;
 use std::time::{Duration, Instant};
@@ -59,6 +60,18 @@ struct Tab {
     /// A physical device the hub stopped listing (unplugged); the tab
     /// stays and its viewer comes back when the device does.
     disconnected: bool,
+    /// An iPhone's screen capture (the active tab's only).
+    #[cfg(target_os = "macos")]
+    iphone: super::iphone::TabMirror,
+}
+
+impl Tab {
+    /// Drop what shows the device (web view, screen capture); the tab stays.
+    fn drop_viewer(&mut self) {
+        self.surface = None;
+        #[cfg(target_os = "macos")]
+        self.iphone.stop();
+    }
 }
 
 pub struct DevicePanel {
@@ -83,6 +96,9 @@ pub struct DevicePanel {
     following: Vec<(LaunchIntent, Instant)>,
     /// Names or ids `gentle-device open` asked for before the list arrived.
     pending: Vec<String>,
+    /// macOS asking the user for the camera, for an iPhone tab.
+    #[cfg(target_os = "macos")]
+    asking_camera: Option<Task<()>>,
     _hub: Subscription,
 }
 
@@ -108,6 +124,8 @@ impl DevicePanel {
             picking: false,
             following: Vec::new(),
             pending: Vec::new(),
+            #[cfg(target_os = "macos")]
+            asking_camera: None,
             _hub: subscription,
         }
     }
@@ -256,9 +274,9 @@ impl DevicePanel {
         self.slide = None;
         self.responsive_floating = false;
         self.responsive_suspended = false;
-        // The web views (and their streams) go; the tabs stay.
+        // The web views and captures (and their streams) go; the tabs stay.
         for tab in &mut self.tabs {
-            tab.surface = None;
+            tab.drop_viewer();
         }
         self.hub.update(cx, |hub, cx| hub.watch(false, cx));
         cx.emit(DevicePanelEvent::Layout);
@@ -303,6 +321,8 @@ impl DevicePanel {
                     surface: None,
                     activity: None,
                     disconnected: false,
+                    #[cfg(target_os = "macos")]
+                    iphone: Default::default(),
                 });
                 self.tabs.len() - 1
             }
@@ -371,10 +391,10 @@ impl DevicePanel {
 
     fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
         self.active = index.min(self.tabs.len().saturating_sub(1));
-        // Only the active tab keeps a web view.
+        // Only the active tab keeps a web view or a capture.
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if i != self.active {
-                tab.surface = None;
+                tab.drop_viewer();
             }
         }
         self.sync(cx);
@@ -408,18 +428,33 @@ impl DevicePanel {
         self.hub.update(cx, |hub, cx| hub.shutdown(device, cx));
     }
 
+    /// macOS answered the camera request of an iPhone tab: start its
+    /// capture, or show that access was refused.
+    #[cfg(target_os = "macos")]
+    pub(super) fn camera_answered(&mut self, cx: &mut Context<Self>) {
+        self.asking_camera = None;
+        self.sync(cx);
+    }
+
     /// Follow the hub: device states, the viewers for running devices, and
     /// the devices agents asked for.
     fn sync(&mut self, cx: &mut Context<Self>) {
         let hub = self.hub.read(cx);
         let port = hub.port();
+        let iphones_listed = hub.iphones_listed();
         let devices = hub.devices().to_vec();
         for tab in &mut self.tabs {
             if let Some(device) = devices.iter().find(|d| d.key() == tab.device.key()) {
                 tab.device = device.clone();
             }
-            // Only a current hub list says a device left.
-            tab.disconnected = port.is_some() && disconnected(&tab.device, &devices);
+            // Only a current list says a device left: the hub's, or for an
+            // iPhone (which never comes from the hub) AVFoundation's.
+            let listed = if tab.device.view_only() {
+                iphones_listed
+            } else {
+                port.is_some()
+            };
+            tab.disconnected = listed && disconnected(&tab.device, &devices);
         }
         // Devices agents asked for by name, now that the list has them.
         let pending = std::mem::take(&mut self.pending);
@@ -456,6 +491,23 @@ impl DevicePanel {
         // The active tab's viewer, once its device runs and the panel shows.
         let visible = self.visible;
         let covered = self.covered || self.slide.is_some();
+        // With "Use devices" off an iPhone tab captures nothing, like the
+        // hub's tabs.
+        #[cfg(target_os = "macos")]
+        let enabled = self.hub.read(cx).prefs().enabled;
+        #[cfg(target_os = "macos")]
+        if let Some(tab) = self
+            .tabs
+            .get_mut(self.active)
+            .filter(|t| t.device.view_only())
+        {
+            // An iPhone: its screen capture, not the hub's viewer.
+            let show = enabled && visible && !self.picking && !tab.disconnected;
+            let device = tab.device.clone();
+            tab.iphone.sync(&device, show, &mut self.asking_camera, cx);
+            cx.notify();
+            return;
+        }
         if let (Some(port), Some(tab)) = (port, self.tabs.get_mut(self.active)) {
             let ready = tab.device.state == State::Ready && !tab.disconnected;
             let current = tab.surface.as_ref().map(|(p, _)| *p);
@@ -643,14 +695,19 @@ impl DevicePanel {
     }
 
     /// The device list, under "Connected devices" and "Virtual devices":
-    /// running first, each opens (and boots, if virtual) on click.
+    /// running first, each opens (and boots, if virtual) on click. A hub
+    /// that isn't running says why above the list; connected iPhones don't
+    /// need it and are listed anyway.
     fn render_picker(&self, cx: &mut Context<Self>) -> Div {
         let hub = self.hub.read(cx);
         let mut list = v_flex().gap_0p5().p_2();
-        if let Some(note) = hub_note(hub.status()) {
-            return list.child(note.render(cx));
-        }
+        let note = hub_note(hub.status());
+        let has_note = note.is_some();
         let devices = hub.devices().to_vec();
+        if let Some(note) = note {
+            list = list.child(note.render(cx));
+        }
+        let hub = self.hub.read(cx);
         let errors: Vec<String> = hub
             .errors()
             .iter()
@@ -658,7 +715,7 @@ impl DevicePanel {
             .chain(hub.last_error())
             .map(str::to_string)
             .collect();
-        if devices.is_empty() {
+        if devices.is_empty() && !has_note {
             list = list.child(
                 div()
                     .p_3()
@@ -719,13 +776,13 @@ impl DevicePanel {
                             .truncate()
                             .child(device.name.clone()),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(ui::faint())
-                            .truncate()
-                            .child(device.subtitle()),
-                    ),
+                    .child(div().text_xs().text_color(ui::faint()).truncate().child(
+                        if device.view_only() {
+                            language::text(cx, "devices.iphone.view_only")
+                        } else {
+                            device.subtitle()
+                        },
+                    )),
             )
             .child(if device.physical {
                 ui::chip(language::text(cx, "devices.state.connected"), ui::success())
@@ -763,6 +820,17 @@ impl DevicePanel {
                 .into_any_element()
         };
         let platform = tab.device.platform;
+        // An iPhone doesn't go through the hub: its body ignores the hub's
+        // status, unless "Use devices" is off (the hub's note says so).
+        #[cfg(target_os = "macos")]
+        if tab.device.view_only() && hub.prefs().enabled {
+            return super::iphone::body(
+                &tab.iphone,
+                tab.disconnected,
+                |cx| disconnected_body(platform, cx),
+                cx,
+            );
+        }
         if let Some(note) = hub_note(hub.status()) {
             return div().p_2().child(note.render(cx)).into_any_element();
         }
