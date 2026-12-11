@@ -13,9 +13,12 @@ use crate::features::setup::devices as setup;
 use crate::platform::instance;
 
 const USAGE: &str = "\
-gentle-device: simulators and emulators in Gentle Shell's device panel
+gentle-device: the devices in Gentle Shell's device panel
 
-  gentle-device list               every iOS simulator and Android emulator
+  gentle-device list               every iOS simulator and Android emulator,
+                                   plus Android phones on a cable when
+                                   Configuration → Devices allows agents to
+                                   use them (an iPhone is never listed)
   gentle-device open <name|id>     boot it (if needed) and show it in the app
   gentle-device close <name|id> [--shutdown]
                                    close its tab; --shutdown also turns it off
@@ -97,7 +100,11 @@ fn wait_for_hub() -> Result<u16, String> {
 }
 
 fn list(json: bool) -> i32 {
-    let listed = wait_for_hub().and_then(hub::list).map(for_agents);
+    let prefs = setup::prefs();
+    let physical = prefs.physical_agents;
+    let listed = wait_for_hub()
+        .and_then(hub::list)
+        .map(|listed| agents_view(listed, prefs));
     let (devices, errors) = match listed {
         Ok(listed) => listed,
         Err(error) => {
@@ -135,9 +142,7 @@ fn list(json: bool) -> i32 {
             );
         }
         if devices.is_empty() {
-            println!(
-                "No simulators or emulators. Install Xcode (iOS) or Android Studio and create one."
-            );
+            println!("{}", empty_message(physical));
         }
     }
     for error in errors {
@@ -156,9 +161,10 @@ fn open(query: &str) -> i32 {
     };
     let deadline = Instant::now() + Duration::from_secs(240);
     let mut said_booting = false;
+    let prefs = setup::prefs();
     let device = loop {
         let listed = hub::list(port).map(|(d, _)| d).unwrap_or_default();
-        let devices = agent_devices(listed.clone());
+        let devices = agent_devices(listed.clone(), prefs.physical_agents);
         match lookup(&listed, &devices, query) {
             Lookup::Found(device) if device.state == State::Ready => break device.clone(),
             Lookup::Found(device) if !said_booting => {
@@ -167,9 +173,7 @@ fn open(query: &str) -> i32 {
             }
             Lookup::Found(_) | Lookup::Wait => {}
             Lookup::Missing => {
-                eprintln!(
-                    "gentle-device: no simulator or emulator named \"{query}\". Run `gentle-device list`."
-                );
+                eprintln!("{}", not_found(query));
                 return 1;
             }
         }
@@ -204,9 +208,37 @@ fn lookup<'a>(listed: &[Device], devices: &'a [Device], query: &str) -> Lookup<'
 }
 
 /// The hub's list as agents see it: physical devices stay out of the agent
-/// path.
-fn for_agents((devices, errors): (Vec<Device>, Vec<String>)) -> (Vec<Device>, Vec<String>) {
-    (agent_devices(devices), errors)
+/// path unless Configuration → Devices allows them (`physical`, read from the
+/// settings file because this runs as its own process).
+fn for_agents(
+    (devices, errors): (Vec<Device>, Vec<String>),
+    physical: bool,
+) -> (Vec<Device>, Vec<String>) {
+    (agent_devices(devices, physical), errors)
+}
+
+/// The hub's list as agents see it with Configuration → Devices' switches
+/// (`list` and `open` read them from the settings file).
+fn agents_view(
+    listed: (Vec<Device>, Vec<String>),
+    prefs: setup::Prefs,
+) -> (Vec<Device>, Vec<String>) {
+    for_agents(listed, prefs.physical_agents)
+}
+
+/// What `open` prints when no device agents may use has that name or id.
+fn not_found(query: &str) -> String {
+    format!("gentle-device: no device named \"{query}\". Run `gentle-device list`.")
+}
+
+/// What `list` prints when there is nothing to list: phones on a cable are
+/// mentioned only when they would be listed.
+fn empty_message(physical: bool) -> &'static str {
+    if physical {
+        "No simulators, emulators or phones on a cable. Install Xcode (iOS) or Android Studio and create one, or connect a phone with USB debugging on."
+    } else {
+        "No simulators or emulators. Install Xcode (iOS) or Android Studio and create one."
+    }
 }
 
 fn platform_name(platform: Platform) -> &'static str {
@@ -249,7 +281,11 @@ fn quick_start(device: &Device, agent_device: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lookup, Request, find_device, for_agents, lookup, parse};
+    use super::{
+        Lookup, Request, USAGE, agents_view, empty_message, find_device, for_agents, lookup,
+        not_found, parse,
+    };
+    use crate::features::setup::devices::Prefs;
     use gentle_core::devices::{Device, Platform, State};
 
     fn args(text: &str) -> Vec<String> {
@@ -275,6 +311,77 @@ mod tests {
         assert!(parse(&[]).is_err());
     }
 
+    /// `list`'s help says phones can be listed, and that only Android ones
+    /// can: an iPhone never reaches agents.
+    #[test]
+    fn usage_says_only_android_phones_on_a_cable_can_be_listed() {
+        let usage = parse(&[]).unwrap_err();
+        assert_eq!(usage, USAGE);
+        let list = usage
+            .lines()
+            .skip_while(|l| !l.contains("gentle-device list"))
+            .take_while(|l| !l.contains("gentle-device open"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let list = list.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(list.contains("Android phones on a cable"), "{list}");
+        assert!(list.contains("an iPhone is never listed"), "{list}");
+        assert!(!list.contains(" phones on a cable only"), "{list}");
+    }
+
+    /// The empty `list` mentions phones only when they would be listed.
+    #[test]
+    fn the_empty_list_mentions_phones_only_when_they_are_allowed() {
+        assert!(!empty_message(false).contains("phone"));
+        assert!(empty_message(true).contains("phones on a cable"));
+        assert!(empty_message(true).contains("USB debugging"));
+    }
+
+    /// `open`'s not-found text names the query and no device kind, since a
+    /// phone can be asked for too.
+    #[test]
+    fn open_not_found_names_the_query_and_no_device_kind() {
+        let text = not_found("OnePlus BE2029");
+        assert!(text.contains("\"OnePlus BE2029\""), "{text}");
+        assert!(text.contains("gentle-device list"), "{text}");
+        assert!(!text.contains("simulator"), "{text}");
+        assert!(!text.contains("emulator"), "{text}");
+    }
+
+    /// `list` and `open` filter with the preference that allows physical
+    /// devices for agents, not any other switch.
+    #[test]
+    fn agents_see_phones_only_with_the_physical_agents_preference() {
+        let phone = Device {
+            platform: Platform::Android,
+            id: "31855882".into(),
+            name: "OnePlus BE2029".into(),
+            state: State::Ready,
+            os: None,
+            physical: true,
+        };
+        let ids = |prefs: Prefs| -> Vec<String> {
+            agents_view((vec![phone.clone()], Vec::new()), prefs)
+                .0
+                .into_iter()
+                .map(|d| d.id)
+                .collect()
+        };
+        let on = Prefs {
+            enabled: true,
+            agents: true,
+            physical_agents: true,
+        };
+        assert_eq!(ids(on), vec!["31855882".to_string()]);
+        assert!(
+            ids(Prefs {
+                physical_agents: false,
+                ..on
+            })
+            .is_empty()
+        );
+    }
+
     /// `gentle-device list` and `open` never see a phone on a cable, even
     /// asked for by its serial or model; emulators and errors pass through.
     #[test]
@@ -287,19 +394,36 @@ mod tests {
             os: None,
             physical,
         };
-        let (devices, errors) = for_agents((
-            vec![
-                device("31855882", "OnePlus BE2029", true),
-                device("emulator-5554", "Pixel_7", false),
-            ],
-            vec!["adb: offline".into()],
-        ));
+        let (devices, errors) = for_agents(
+            (
+                vec![
+                    device("31855882", "OnePlus BE2029", true),
+                    device("emulator-5554", "Pixel_7", false),
+                ],
+                vec!["adb: offline".into()],
+            ),
+            false,
+        );
         let ids: Vec<&str> = devices.iter().map(|d| d.id.as_str()).collect();
         assert_eq!(ids, vec!["emulator-5554"]);
         assert_eq!(errors, vec!["adb: offline".to_string()]);
         assert!(find_device(&devices, "31855882").is_none());
         assert!(find_device(&devices, "OnePlus BE2029").is_none());
         assert!(find_device(&devices, "Pixel 7").is_some());
+
+        // Allowed in Configuration → Devices, the phone can be listed and found.
+        let (devices, _) = for_agents(
+            (
+                vec![
+                    device("31855882", "OnePlus BE2029", true),
+                    device("emulator-5554", "Pixel_7", false),
+                ],
+                Vec::new(),
+            ),
+            true,
+        );
+        assert!(find_device(&devices, "31855882").is_some());
+        assert!(find_device(&devices, "OnePlus BE2029").is_some());
     }
 
     /// `open` of a hidden phone fails at once, even with no emulator listed;

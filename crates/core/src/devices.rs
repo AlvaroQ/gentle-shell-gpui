@@ -189,10 +189,14 @@ pub fn hub_devices(json: &str, avds: &[String]) -> Result<(Vec<Device>, Vec<Stri
 }
 
 /// The devices agents may use (`gentle-device`, launches they start):
-/// simulators and emulators only: a physical device stays out of the agent
-/// path.
-pub fn agent_devices(devices: Vec<Device>) -> Vec<Device> {
-    devices.into_iter().filter(|d| !d.physical).collect()
+/// simulators and emulators, plus physical devices only when the user allows
+/// it (`physical`, off by default). The app still never powers a physical
+/// one.
+pub fn agent_devices(devices: Vec<Device>, physical: bool) -> Vec<Device> {
+    devices
+        .into_iter()
+        .filter(|d| physical || !d.physical)
+        .collect()
 }
 
 /// What a hub-viewed tab (an emulator, simulator or Android phone) shows.
@@ -626,7 +630,7 @@ mod tests {
         // and still not offered to agents.
         let idle = device("31855882", "OnePlus BE2029", State::Shutdown, true);
         assert!(!idle.app_controls_power());
-        assert!(agent_devices(vec![idle]).is_empty());
+        assert!(agent_devices(vec![idle], false).is_empty());
     }
 
     #[test]
@@ -635,8 +639,29 @@ mod tests {
             device("31855882", "OnePlus BE2029", State::Ready, true),
             device("emulator-5554", "Pixel_7", State::Ready, false),
         ];
-        let ids: Vec<String> = agent_devices(devices).into_iter().map(|d| d.id).collect();
+        let ids: Vec<String> = agent_devices(devices, false)
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
         assert_eq!(ids, vec!["emulator-5554".to_string()]);
+    }
+
+    #[test]
+    fn agents_see_physical_devices_only_when_the_user_allows_it() {
+        let devices = vec![
+            device("31855882", "OnePlus BE2029", State::Ready, true),
+            device("emulator-5554", "Pixel_7", State::Ready, false),
+        ];
+        let ids: Vec<String> = agent_devices(devices.clone(), true)
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["31855882".to_string(), "emulator-5554".to_string()]
+        );
+        // Allowed or not, the phone is never the app's to power.
+        assert!(!devices[0].app_controls_power());
     }
 
     #[test]

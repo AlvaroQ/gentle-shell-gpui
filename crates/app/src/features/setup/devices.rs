@@ -75,7 +75,7 @@ pub fn node_version() -> Option<(PathBuf, (u64, u64, u64))> {
     Some((node, version))
 }
 
-/// The two switches in Configuration → Devices, in the app's settings file.
+/// The switches in Configuration → Devices, in the app's settings file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Prefs {
     /// Show simulators and emulators in the device panel (runs the hub).
@@ -83,6 +83,9 @@ pub struct Prefs {
     /// New agent sessions get `gentle-device`, `agent-device` and the
     /// instructions to use them.
     pub agents: bool,
+    /// Agents may also list and open physical devices on a cable (off by
+    /// default; the app still never boots or shuts one down).
+    pub physical_agents: bool,
 }
 
 pub fn prefs() -> Prefs {
@@ -96,6 +99,7 @@ pub fn prefs() -> Prefs {
     Prefs {
         enabled: devices["enabled"] == true,
         agents: devices["agents"] == true,
+        physical_agents: devices["physical_agents"] == true,
     }
 }
 
@@ -104,7 +108,11 @@ pub fn save_prefs(prefs: Prefs) -> Result<(), String> {
     crate::shared::themes::write_key(
         &path,
         "devices",
-        json!({"enabled": prefs.enabled, "agents": prefs.agents}),
+        json!({
+            "enabled": prefs.enabled,
+            "agents": prefs.agents,
+            "physical_agents": prefs.physical_agents,
+        }),
     )
     .map_err(|e| format!("Couldn't save the device settings: {e}"))
 }

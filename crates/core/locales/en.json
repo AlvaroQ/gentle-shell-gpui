@@ -668,6 +668,8 @@
   "settings.devices.agents": "Agents can use devices",
   "settings.devices.agents_hint": "New agent sessions can open and drive these devices (gentle-device, agent-device).",
   "settings.devices.agents_note": "New agent sessions use it; open tabs pick it up after /reload.",
+  "settings.devices.physical_agents": "Agents can use connected devices",
+  "settings.devices.physical_agents_hint": "Agents can also list and open phones on a cable. The app never turns them on or off.",
   "settings.devices.installing_hub": "Installing the device hub",
   "settings.devices.installing_agent": "Installing agent-device",
   "settings.devices.installs_when_on": "installs when you turn this on",

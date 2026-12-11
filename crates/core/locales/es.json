@@ -668,6 +668,8 @@
   "settings.devices.agents": "Los agentes pueden usar dispositivos",
   "settings.devices.agents_hint": "Las sesiones nuevas de agentes pueden abrir y manejar estos dispositivos (gentle-device, agent-device).",
   "settings.devices.agents_note": "Las sesiones nuevas de agentes lo usan; las pestañas abiertas lo toman después de /reload.",
+  "settings.devices.physical_agents": "Los agentes pueden usar dispositivos conectados",
+  "settings.devices.physical_agents_hint": "Los agentes también pueden listar y abrir teléfonos conectados por cable. La app nunca los enciende ni los apaga.",
   "settings.devices.installing_hub": "Instalando el hub de dispositivos",
   "settings.devices.installing_agent": "Instalando agent-device",
   "settings.devices.installs_when_on": "se instala cuando lo activas",

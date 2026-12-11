@@ -375,11 +375,11 @@ impl Hub {
         let _ = all_done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     }
 
-    /// The device `query` names, among those agents may use (never a
-    /// physical device); see [`find_device`]. Only `gentle-device` asks by
-    /// name.
+    /// The device `query` names, among those agents may use (physical
+    /// devices only when the user allows it); see [`find_device`]. Only
+    /// `gentle-device` asks by name.
     pub fn find(&self, query: &str) -> Option<&Device> {
-        let agents = agent_devices(self.devices.clone());
+        let agents = agent_devices(self.devices.clone(), self.prefs.physical_agents);
         let wanted = find_device(&agents, query)?.key();
         self.devices.iter().find(|d| d.key() == wanted)
     }

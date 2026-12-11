@@ -34,10 +34,12 @@ pub(super) struct Devices {
 type Work = fn(&(dyn Fn(String) + Send + Sync), &Words) -> Result<(), String>;
 
 /// Which switch a change is for.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Switch {
     Use,
     Agents,
+    /// Agents may also use physical devices; installs nothing.
+    PhysicalAgents,
 }
 
 impl SettingsView {
@@ -65,8 +67,10 @@ impl SettingsView {
         match switch {
             Switch::Use => prefs.enabled = on,
             Switch::Agents => prefs.agents = on,
+            Switch::PhysicalAgents => prefs.physical_agents = on,
         }
-        if !on {
+        // Letting agents use connected devices installs nothing.
+        if !on || switch == Switch::PhysicalAgents {
             self.save_device_prefs(prefs, cx);
             return;
         }
@@ -79,6 +83,7 @@ impl SettingsView {
                 language::text(cx, "settings.devices.installing_agent"),
                 setup::install_agent,
             ),
+            Switch::PhysicalAgents => return,
         };
         self.devices.job = Some(label);
         self.devices.log.clear();
@@ -224,6 +229,14 @@ impl SettingsView {
                 ),
                 Switch::Agents,
                 prefs.agents,
+                cx,
+            ))
+            .child(self.device_switch(
+                "devices-physical-agents",
+                language::text(cx, "settings.devices.physical_agents"),
+                language::text(cx, "settings.devices.physical_agents_hint"),
+                Switch::PhysicalAgents,
+                prefs.physical_agents,
                 cx,
             ))
             .child(status_row("Node.js", met(status.node_ok()), node))

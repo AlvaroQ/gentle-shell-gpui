@@ -51,6 +51,25 @@ usual tools, then install and launch through `agent-device`.
 - `gentle-device close \"<name>\" --shutdown` turns a device off when you're done with it.
 ";
 
+/// Added when the user lets agents use physical devices: a phone is theirs.
+const PHYSICAL_DEVICES: &str = "\
+- `gentle-device list` also shows Android phones on a cable. Opening one only shows it in the panel: \
+the app never boots or shuts down a phone, and `close --shutdown` leaves it on.
+";
+
+/// The device part of the instructions for `prefs`: none unless agents may
+/// use devices, and the physical-phone notes only when the user allows it.
+fn devices_text(prefs: Prefs) -> String {
+    let mut text = String::new();
+    if prefs.enabled && prefs.agents {
+        text.push_str(DEVICES);
+        if prefs.physical_agents {
+            text.push_str(PHYSICAL_DEVICES);
+        }
+    }
+    text
+}
+
 /// The guide to making app themes, written into the app's themes folder.
 const THEME_GUIDE: &str = include_str!("../../../themes/GUIDE.md");
 
@@ -113,9 +132,7 @@ fn write_if_changed(path: &Path, text: &str) -> Option<()> {
 pub fn agent_instructions(prefs: Prefs) -> Option<PathBuf> {
     let path = crate::shared::data_dir::app()?.join("agent-instructions.md");
     let mut text = PAGES.to_string();
-    if prefs.enabled && prefs.agents {
-        text.push_str(DEVICES);
-    }
+    text.push_str(&devices_text(prefs));
     if let Some(dir) = crate::shared::themes::app_themes_dir() {
         let scenes: Vec<String> = crate::shared::backdrop::builtin_scene_names()
             .map(|name| format!("`{name}`"))
@@ -128,4 +145,26 @@ pub fn agent_instructions(prefs: Prefs) -> Option<PathBuf> {
     }
     write_if_changed(&path, &text)?;
     Some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agents_hear_about_phones_only_when_the_user_allows_physical_devices() {
+        let prefs = |enabled, agents, physical_agents| Prefs {
+            enabled,
+            agents,
+            physical_agents,
+        };
+        assert_eq!(devices_text(prefs(true, true, false)), DEVICES);
+        assert_eq!(
+            devices_text(prefs(true, true, true)),
+            format!("{DEVICES}{PHYSICAL_DEVICES}")
+        );
+        // No devices for agents: nothing about phones either.
+        assert!(devices_text(prefs(true, false, true)).is_empty());
+        assert!(devices_text(prefs(false, true, true)).is_empty());
+    }
 }
